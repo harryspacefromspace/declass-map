@@ -2370,6 +2370,20 @@ function seqCompare(a, b) {{
 }}
 
 // `year`/`seq`/`frame` aren't stored per-feature; derive once so filters stay fast.
+// The header's counts and date are baked into the page when the daily build runs, but
+// the page only reaches the site when someone deploys, so it can lag by weeks. The data
+// file records its own generation date and per-dataset counts, so show those instead.
+function refreshStats() {{
+  const m = GEOJSON && GEOJSON.metadata;
+  const el = document.querySelectorAll('#stats strong');
+  if (!m || el.length < 4) return;
+  const c = m.counts || {{}};
+  ['corona2', 'declassii', 'declassiii'].forEach((k, i) => {{
+    if (typeof c[k] === 'number') el[i].textContent = c[k].toLocaleString();
+  }});
+  if (m.generated) el[3].textContent = String(m.generated).slice(0, 10);
+}}
+
 function hydrate(feats) {{
   for (const f of feats) {{
     const p = f.properties;
@@ -2387,7 +2401,7 @@ function hydrate(feats) {{
   counter.textContent = 'Loading scenes…';
   fetch(DATA_URL)
     .then(r => {{ if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }})
-    .then(data => {{ GEOJSON = data; hydrate(GEOJSON.features); buildLayers(); importQueueFromHash(); }})
+    .then(data => {{ GEOJSON = data; hydrate(GEOJSON.features); buildLayers(); refreshStats(); importQueueFromHash(); }})
     .catch(err => {{
       console.error('Scene data load failed:', err);
       counter.textContent = 'Failed to load scenes — retrying…';
