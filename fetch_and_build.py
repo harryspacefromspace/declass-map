@@ -1457,9 +1457,9 @@ body{{
 #bd .bd-title{{font-size:12px;color:#ddd;font-weight:500;margin-bottom:8px}}
 #bd-nofolder{{display:none;font-size:11px;color:#ffa726;line-height:1.5;margin-bottom:8px}}
 .bd-folderrow{{display:flex;align-items:center;gap:9px;margin-bottom:8px}}
-.bd-folderrow button,#bd-stop{{background:#2a2a2a;border:1px solid #3a3a3a;color:#ddd;border-radius:7px;padding:7px 12px;
+.bd-folderrow button,#bd-stop,#bd-retry{{background:#2a2a2a;border:1px solid #3a3a3a;color:#ddd;border-radius:7px;padding:7px 12px;
   font-size:12px;cursor:pointer;font-weight:500;white-space:nowrap;font-family:inherit}}
-.bd-folderrow button:hover,#bd-stop:hover:not(:disabled){{background:#333;border-color:#555;color:#fff}}
+.bd-folderrow button:hover,#bd-stop:hover:not(:disabled),#bd-retry:hover{{background:#333;border-color:#555;color:#fff}}
 #bd-folder{{font-size:12px;color:#777;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
 #bd-folder.set{{color:#81c995}}
 .bd-creds{{display:flex;gap:7px;margin-bottom:7px}}
@@ -2003,6 +2003,7 @@ body{{
       <label class="bd-rem"><input type="checkbox" id="bd-remember"> Remember my login in this browser</label>
       <div class="bd-go">
         <button id="bd-start">⬇ Download all</button>
+        <button id="bd-retry" style="display:none">↻ Retry failed</button>
         <button id="bd-stop" disabled>Stop</button>
       </div>
       <div id="bd-bar"><i></i></div>
@@ -3035,7 +3036,12 @@ function buildCartScript() {{
 // USGS sends no CORS headers, so API calls go through our /m2m/ proxy and, if a
 // download host refuses cross-origin reads too, the file comes via /dl.
 const BD_OK = typeof window.showDirectoryPicker === 'function';
-const bd = {{root: null, running: false, stop: false, abort: null, extras: true}};
+const bd = {{root: null, running: false, stop: false, abort: null, extras: true, failed: []}};
+const BD_ATTEMPTS = 4, BD_WAITS = [5000, 15000, 45000];   // tries per image, pauses between them
+async function bdPause(ms) {{   // a wait that Stop can cut short
+  const end = Date.now() + ms;
+  while (!bd.stop && Date.now() < end) await bdSleep(500);
+}}
 const $bd = id => document.getElementById(id);
 const bdSleep = ms => new Promise(r => setTimeout(r, ms));
 const bdBatches = (a, n = 250) => {{ const o = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; }};
@@ -3189,9 +3195,10 @@ async function bdDownloadScene(eid, url, rec, onBytes) {{
   const fh = await dir.getFileHandle(name, {{create: true}});
   const w = await fh.createWritable();      // written to a temp file, committed on close
   let got = 0;
-  const counter = new TransformStream({{transform(chunk, ctl) {{
-    got += chunk.byteLength; onBytes(got, total); ctl.enqueue(chunk);
-  }}}});
+  const counter = new TransformStream({{
+    transform(chunk, ctl) {{ got += chunk.byteLength; onBytes(got, total); ctl.enqueue(chunk); }},
+    flush() {{ if (total && got < total) throw new Error('incomplete download'); }}
+  }});
   await res.body.pipeThrough(counter).pipeTo(w);    // closes (or aborts) the writable itself
   if (bd.extras && rec) await bdSaveExtras(dir, rec);
   await bdWrite(dir, '.done', '');
@@ -3242,7 +3249,20 @@ async function bdRun(items, user, token) {{
           try {{
             ((await bdApi('scene-metadata-list', {{datasetName: ds, entityIds: chunk, metadataType: 'full'}}, key)) || [])
               .forEach(r => {{ records[r.entityId] = r; }});
-          }} catch (e) {{ bdLog('Metadata unavailable for a batch - continuing without it.'); }}
+          }} catch (e) {{
+            bdLog('Batch metadata request failed (' + e.message + ') - asking scene by scene.');
+            let tried = 0, bad = 0, reason = '';
+            for (const id of chunk) {{
+              if (bd.stop || (tried >= 3 && bad === tried)) break;   // every one failing: stop asking
+              tried++;
+              try {{
+                const rec = await bdApi('scene-metadata', {{datasetName: ds, entityId: id, metadataType: 'full'}}, key);
+                if (rec) records[id] = rec;
+              }} catch (e2) {{ bad++; reason = e2.message; }}
+              await bdSleep(100);
+            }}
+            if (bad) bdLog('Metadata still unavailable (' + reason + ') - downloading images without it.');
+          }}
           await bdSleep(200);
         }}
       }}
@@ -3274,29 +3294,56 @@ async function bdRun(items, user, token) {{
 
     const total = ready.length + pending.size;
     let done = 0, failed = 0;
+    const productOf = {{}};
+    downloads.forEach(d => {{ productOf[d.entityId] = d.productId; }});
+    // USGS links are signed and short-lived, so a retry asks for a new one.
+    const freshUrl = async (eid, old) => {{
+      try {{
+        const r = (await bdApi('download-request', {{downloads: [{{entityId: eid, productId: productOf[eid]}}], label}}, key)) || {{}};
+        const d = (r.availableDownloads || []).find(x => x.entityId === eid && x.url);
+        return d ? d.url : old;
+      }} catch (e) {{ return old; }}
+    }};
+    const tryPoll = async () => {{
+      try {{ await poll(); }} catch (e) {{ bdLog('Could not check on queued scenes: ' + e.message); }}
+    }};
     while (!bd.stop && (ready.length || pending.size)) {{
       if (!ready.length) {{
         if (polls >= 120) break;      // about an hour of waiting on USGS
         bdStatus(pending.size + ' scene(s) still being prepared by USGS - checking every 30s…');
         await bdSleep(30000);
-        if (!bd.stop) await poll();
+        if (!bd.stop) await tryPoll();
         continue;
       }}
       const {{eid, url}} = ready.shift(), n = done + failed + 1;
-      bdStatus('Downloading ' + eid + ' (' + n + ' of ' + total + ')');
-      try {{
-        await bdDownloadScene(eid, url, records[eid], (got, tot) => {{
-          const mb = (got / 1048576).toFixed(0), t = tot ? ' of ' + (tot / 1048576).toFixed(0) : '';
-          bdStatus('Downloading ' + eid + ' (' + n + ' of ' + total + ') - ' + mb + t + ' MB');
-          bdBar((done + failed + (tot ? got / tot : 0)) / total);
-        }});
-        done++;
-      }} catch (e) {{
-        if (bd.stop) break;
-        failed++; bdLog('Failed ' + eid + ': ' + e.message);
+      let link = url, ok = false, why = '';
+      for (let attempt = 1; attempt <= BD_ATTEMPTS && !bd.stop; attempt++) {{
+        if (attempt > 1) {{
+          const wait = BD_WAITS[attempt - 2];
+          bdStatus(eid + ': ' + why + ' - retrying in ' + wait / 1000 + 's (attempt ' + attempt + ' of ' + BD_ATTEMPTS + ')');
+          await bdPause(wait);
+          if (bd.stop) break;
+          link = await freshUrl(eid, link);
+        }}
+        bdStatus('Downloading ' + eid + ' (' + n + ' of ' + total + ')');
+        try {{
+          await bdDownloadScene(eid, link, records[eid], (got, tot) => {{
+            const mb = (got / 1048576).toFixed(0), t = tot ? ' of ' + (tot / 1048576).toFixed(0) : '';
+            bdStatus('Downloading ' + eid + ' (' + n + ' of ' + total + ') - ' + mb + t + ' MB');
+            bdBar((done + failed + (tot ? got / tot : 0)) / total);
+          }});
+          ok = true;
+          break;
+        }} catch (e) {{ why = e.message; }}
+      }}
+      if (!ok && bd.stop) {{ ready.unshift({{eid, url: link}}); break; }}
+      if (ok) done++;
+      else {{
+        failed++; bd.failed.push(eid);
+        bdLog('Failed ' + eid + ' after ' + BD_ATTEMPTS + ' attempts: ' + why);
       }}
       bdBar((done + failed) / total);
-      if (pending.size && Date.now() - lastPoll > 30000) await poll();
+      if (pending.size && Date.now() - lastPoll > 30000) await tryPoll();
     }}
 
     const left = ready.map(r => r.eid).concat([...pending]);
@@ -3313,7 +3360,8 @@ async function bdRun(items, user, token) {{
   }}
 }}
 
-async function bdStart() {{
+// `only` is a set of entity IDs to limit the run to (the Retry failed button).
+async function bdStart(only) {{
   if (bd.running || !cart.size) return;
   if (BD_OK) {{
     if (!bd.root) {{ bdStatus('Choose a download folder first.', 'err'); return; }}
@@ -3326,12 +3374,22 @@ async function bdStart() {{
     else localStorage.removeItem('m2m_creds');
   }} catch (e) {{}}
   bd.running = true; bd.stop = false; bd.extras = $bd('opt-extras').checked;
+  bd.failed = [];
+  $bd('bd-retry').style.display = 'none';
   $bd('bd-log').textContent = ''; bdBar(0);
   $bd('bd-stop').disabled = false;
   renderCart();
-  try {{ await bdRun([...cart.values()], user, token); }}
-  catch (e) {{ if (!bd.stop) {{ bdStatus('Error: ' + e.message, 'err'); bdLog('Error: ' + e.message); }} }}
-  finally {{ bd.running = false; $bd('bd-stop').disabled = true; renderCart(); }}
+  try {{ await bdRun([...cart.values()].filter(s => !only || only.has(s.entityId)), user, token); }}
+  catch (e) {{
+    if (!bd.stop) {{ bdStatus('Error: ' + e.message, 'err'); bdLog('Error: ' + e.message); }}
+    if (only && !bd.failed.length) bd.failed = [...only];   // keep the button for another go
+  }}
+  finally {{
+    bd.running = false; $bd('bd-stop').disabled = true;
+    $bd('bd-retry').style.display = bd.failed.length ? '' : 'none';
+    $bd('bd-retry').textContent = '↻ Retry ' + bd.failed.length + ' failed';
+    renderCart();
+  }}
 }}
 
 // Inside a frame (the map embedded in another page) browsers refuse the folder
@@ -3354,6 +3412,7 @@ function importQueueFromHash() {{
 }}
 $bd('bd-pick').addEventListener('click', () => BD_EMBEDDED ? bdOpenOwnTab() : bdPick());
 $bd('bd-start').addEventListener('click', () => BD_EMBEDDED ? bdOpenOwnTab() : bdStart());
+$bd('bd-retry').addEventListener('click', () => bdStart(new Set(bd.failed)));
 $bd('bd-stop').addEventListener('click', () => {{ bd.stop = true; if (bd.abort) bd.abort.abort(); }});
 $bd('bd-pick').style.display = BD_OK ? '' : 'none';
 $bd('bd-folder').style.display = BD_OK ? '' : 'none';

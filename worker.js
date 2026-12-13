@@ -141,7 +141,7 @@ async function proxyBrowse(request, url, ctx) {
 const M2M_BASE = 'https://m2m.cr.usgs.gov/api/api/json/stable/';
 const M2M_ENDPOINTS = new Set([
   'login-token', 'logout', 'dataset-search', 'download-options',
-  'download-request', 'download-retrieve', 'scene-metadata-list',
+  'download-request', 'download-retrieve', 'scene-metadata-list', 'scene-metadata',
 ]);
 
 async function proxyM2M(request, url) {
