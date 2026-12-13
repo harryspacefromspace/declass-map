@@ -5469,9 +5469,11 @@ def fetch_published_ids():
         for feat in data.get("features", []):
             p = feat.get("properties", {})
             eid = p.get("entity_id") or p.get("entityId") or p.get("imageId") or ""
-            if eid:
-                # Normalise: uppercase, strip hyphens for fuzzy matching
-                ids.add(eid.upper().replace("-", ""))
+            # A mosaic is one feature covering several frames, listed in entity_ids
+            for one in [eid] + (p.get("entity_ids") or []):
+                if one:
+                    # Normalise: uppercase, strip hyphens for fuzzy matching
+                    ids.add(one.upper().replace("-", ""))
         print(f"  Loaded {len(ids):,} published scene IDs from SpaceFromSpace")
         return ids
     except Exception as e:
