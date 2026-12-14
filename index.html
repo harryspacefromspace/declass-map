@@ -566,7 +566,7 @@ body{
 #bd-start:disabled,#bd-stop:disabled{opacity:.4;cursor:default}
 #bd-bar{height:5px;background:#1a1a1a;border-radius:3px;overflow:hidden;margin-top:10px}
 #bd-bar i{display:block;height:100%;width:0;background:#e0913f;transition:width .25s linear}
-#bd-status{font-size:11.5px;color:#aaa;margin-top:8px;line-height:1.5;word-break:break-word;min-height:15px}
+#bd-status{font-size:11.5px;color:#aaa;margin-top:8px;line-height:1.5;word-break:break-word;min-height:15px;white-space:pre-line}
 #bd-status.err{color:#ef9a9a}
 #bd-status.ok{color:#81c995}
 #cart-box{overflow-y:auto}
@@ -2139,6 +2139,7 @@ function buildCartScript() {
 const BD_OK = typeof window.showDirectoryPicker === 'function';
 const bd = {root: null, running: false, stop: false, abort: null, extras: true, failed: []};
 const BD_ATTEMPTS = 4, BD_WAITS = [5000, 15000, 45000];   // tries per image, pauses between them
+const BD_PARALLEL = 3;   // images fetched at once - USGS is slow per connection
 async function bdPause(ms) {   // a wait that Stop can cut short
   const end = Date.now() + ms;
   while (!bd.stop && Date.now() < end) await bdSleep(500);
@@ -2288,7 +2289,6 @@ async function bdDownloadScene(eid, url, rec, onBytes) {
     return;
   }
   const dir = await bd.root.getDirectoryHandle(eid, {create: true});
-  bd.abort = new AbortController();
   const res = await bdFetch(url, bd.abort.signal);
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const name = bdName(res, url, eid);
@@ -2405,47 +2405,74 @@ async function bdRun(items, user, token) {
         return d ? d.url : old;
       } catch (e) { return old; }
     };
-    const tryPoll = async () => {
-      try { await poll(); } catch (e) { bdLog('Could not check on queued scenes: ' + e.message); }
+    let polling = null;   // shared, so the downloaders never ask twice at once
+    const tryPoll = () => polling || (polling = poll()
+      .catch(e => bdLog('Could not check on queued scenes: ' + e.message))
+      .finally(() => { polling = null; }));
+    // Without folder access the browser does the downloading, one click at a time.
+    const lanes = BD_OK ? BD_PARALLEL : 1;
+    const active = new Map();   // entity ID -> {text, frac} for each download in progress
+    let started = 0, waiting = null;
+    const show = () => {
+      if (bd.stop) return;
+      const lines = [...active.values()].map(a => a.text);
+      if (lines.length) lines.unshift((done + failed) + ' of ' + total + ' finished');
+      if (pending.size) lines.push(pending.size + ' scene(s) still being prepared by USGS - checking every 30s…');
+      bdStatus(lines.join('\n'));
+      let part = 0;
+      active.forEach(a => { part += a.frac; });
+      bdBar((done + failed + part) / total);
     };
-    while (!bd.stop && (ready.length || pending.size)) {
-      if (!ready.length) {
-        if (polls >= 120) break;      // about an hour of waiting on USGS
-        bdStatus(pending.size + ' scene(s) still being prepared by USGS - checking every 30s…');
-        await bdSleep(30000);
-        if (!bd.stop) await tryPoll();
-        continue;
-      }
-      const {eid, url} = ready.shift(), n = done + failed + 1;
-      let link = url, ok = false, why = '';
-      for (let attempt = 1; attempt <= BD_ATTEMPTS && !bd.stop; attempt++) {
-        if (attempt > 1) {
-          const wait = BD_WAITS[attempt - 2];
-          bdStatus(eid + ': ' + why + ' - retrying in ' + wait / 1000 + 's (attempt ' + attempt + ' of ' + BD_ATTEMPTS + ')');
-          await bdPause(wait);
-          if (bd.stop) break;
-          link = await freshUrl(eid, link);
+    const waitForMore = () => waiting || (waiting = (async () => {
+      await bdPause(30000);
+      if (!bd.stop) await tryPoll();
+    })().finally(() => { waiting = null; }));
+
+    const lane = async () => {
+      while (!bd.stop && (ready.length || pending.size)) {
+        if (!ready.length) {
+          if (polls >= 120) break;      // about an hour of waiting on USGS
+          show();
+          await waitForMore();
+          continue;
         }
-        bdStatus('Downloading ' + eid + ' (' + n + ' of ' + total + ')');
-        try {
-          await bdDownloadScene(eid, link, records[eid], (got, tot) => {
-            const mb = (got / 1048576).toFixed(0), t = tot ? ' of ' + (tot / 1048576).toFixed(0) : '';
-            bdStatus('Downloading ' + eid + ' (' + n + ' of ' + total + ') - ' + mb + t + ' MB');
-            bdBar((done + failed + (tot ? got / tot : 0)) / total);
-          });
-          ok = true;
-          break;
-        } catch (e) { why = e.message; }
+        const {eid, url} = ready.shift(), n = ++started;
+        const slot = {text: '', frac: 0};
+        const say = text => { slot.text = text; show(); };
+        active.set(eid, slot);
+        let link = url, ok = false, why = '';
+        for (let attempt = 1; attempt <= BD_ATTEMPTS && !bd.stop; attempt++) {
+          if (attempt > 1) {
+            const wait = BD_WAITS[attempt - 2];
+            slot.frac = 0;
+            say(eid + ': ' + why + ' - retrying in ' + wait / 1000 + 's (attempt ' + attempt + ' of ' + BD_ATTEMPTS + ')');
+            await bdPause(wait);
+            if (bd.stop) break;
+            link = await freshUrl(eid, link);
+          }
+          say('Downloading ' + eid + ' (' + n + ' of ' + total + ')');
+          try {
+            await bdDownloadScene(eid, link, records[eid], (got, tot) => {
+              const mb = (got / 1048576).toFixed(0), t = tot ? ' of ' + (tot / 1048576).toFixed(0) : '';
+              slot.frac = tot ? got / tot : 0;
+              say('Downloading ' + eid + ' (' + n + ' of ' + total + ') - ' + mb + t + ' MB');
+            });
+            ok = true;
+            break;
+          } catch (e) { why = e.message; }
+        }
+        active.delete(eid);
+        if (!ok && bd.stop) { ready.unshift({eid, url: link}); break; }
+        if (ok) done++;
+        else {
+          failed++; bd.failed.push(eid);
+          bdLog('Failed ' + eid + ' after ' + BD_ATTEMPTS + ' attempts: ' + why);
+        }
+        show();
+        if (pending.size && Date.now() - lastPoll > 30000) await tryPoll();
       }
-      if (!ok && bd.stop) { ready.unshift({eid, url: link}); break; }
-      if (ok) done++;
-      else {
-        failed++; bd.failed.push(eid);
-        bdLog('Failed ' + eid + ' after ' + BD_ATTEMPTS + ' attempts: ' + why);
-      }
-      bdBar((done + failed) / total);
-      if (pending.size && Date.now() - lastPoll > 30000) await tryPoll();
-    }
+    };
+    await Promise.all(Array.from({length: lanes}, lane));
 
     const left = ready.map(r => r.eid).concat([...pending]);
     if (left.length && BD_OK && bd.root) {
@@ -2475,6 +2502,7 @@ async function bdStart(only) {
     else localStorage.removeItem('m2m_creds');
   } catch (e) {}
   bd.running = true; bd.stop = false; bd.extras = $bd('opt-extras').checked;
+  bd.abort = new AbortController();   // Stop cancels every download in progress
   bd.failed = [];
   $bd('bd-retry').style.display = 'none';
   $bd('bd-log').textContent = ''; bdBar(0);
