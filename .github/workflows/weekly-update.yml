@@ -144,6 +144,10 @@ jobs:
       - name: Step 4d — Rebuild the compact scene index
         run: python make_scene_index.py available_scenes.geojson scene-index.json.gz
 
+      # DECLASS II thumbnail addresses, for sfs-admin's Scan Shortlist.
+      - name: Step 4h — Rebuild the browse suffix list
+        run: python make_browse_suffix.py available_scenes.geojson browse-suffix.json.gz
+
       # Which frames have a download, for sfs-admin's Scan Shortlist.
       - name: Step 4g — Rebuild the scanned-frame list
         run: python make_scanned_index.py scenes.db scanned-index.json.gz
@@ -313,6 +317,6 @@ jobs:
         run: |
           git config user.name  "declass-map-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add scenes.db index.html scene-index.json.gz scanned-index.json.gz
+          git add scenes.db index.html scene-index.json.gz scanned-index.json.gz browse-suffix.json.gz
           git diff --staged --quiet || git commit -m "Daily update $(date -u +%Y-%m-%d)"
           git push
