@@ -144,6 +144,10 @@ jobs:
       - name: Step 4d — Rebuild the compact scene index
         run: python make_scene_index.py available_scenes.geojson scene-index.json.gz
 
+      # Which frames have a download, for sfs-admin's Scan Shortlist.
+      - name: Step 4g — Rebuild the scanned-frame list
+        run: python make_scanned_index.py scenes.db scanned-index.json.gz
+
       # Per-mission frame files in flight order, for the frame browser. It can't
       # ask the tiles for a mission's neighbours — a tile holds only what is on
       # screen — so the whole archive is ordered here, one file per mission.
@@ -309,6 +313,6 @@ jobs:
         run: |
           git config user.name  "declass-map-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add scenes.db index.html scene-index.json.gz
+          git add scenes.db index.html scene-index.json.gz scanned-index.json.gz
           git diff --staged --quiet || git commit -m "Daily update $(date -u +%Y-%m-%d)"
           git push
