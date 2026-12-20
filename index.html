@@ -1489,12 +1489,7 @@ function passStep(dir) {
     style: {color: '#ffd54f', weight: 2.5, fillColor: '#ffd54f', fillOpacity: 0.2}
   }).addTo(map);
   document.getElementById('map').classList.add('pass-on');
-  const b = passLayer.getBounds();
-  if (b.isValid() && !map.getBounds().contains(b)) {
-    passes.ignoreUntil = Date.now() + 1000;   // this move is ours, keep the list
-    map.fitBounds(b, {padding: [60, 60], maxZoom: map.getZoom()});
-  }
-  passRender();
+  passRender();   // the map stays where it is
 }
 function passReset() {   // the filters changed
   passes.idx = -1; passClearLayer(); passCompute();
