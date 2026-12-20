@@ -1452,7 +1452,7 @@ function passCompute() {
     if (!date) continue;
     const key = passKey(p);
     let g = by.get(key);
-    if (!g) by.set(key, g = {key, date, mission: p.mission || '', camera: p.camera || '', n: 0});
+    if (!g) by.set(key, g = {key, date, sat: p.satellite || '', mission: p.mission || '', camera: p.camera || '', n: 0});
     g.n++;
   }
   passes.list = [...by.values()].sort((a, b) => a.date.localeCompare(b.date)
@@ -1472,7 +1472,7 @@ function passRender() {
   bar.classList.toggle('on', passes.idx >= 0);
   const g = passes.list[passes.idx];
   document.getElementById('pass-label').innerHTML = g
-    ? '<b>Pass ' + (passes.idx + 1) + ' of ' + n + '</b><span>' + g.date + (g.mission ? ' · Mission ' + g.mission : '') +
+    ? '<b>Pass ' + (passes.idx + 1) + ' of ' + n + '</b><span>' + g.date + (g.sat ? ' · ' + g.sat : '') + (g.mission ? ' · Mission ' + g.mission : '') +
       (g.camera ? ' · ' + g.camera : '') + ' · ' + g.n + (g.n === 1 ? ' frame' : ' frames') + '</span>'
     : '<b>' + n.toLocaleString() + (n === 1 ? ' pass' : ' passes') + ' in view</b><span>use ‹ › to step through</span>';
   document.getElementById('pass-x').style.display = g ? '' : 'none';
