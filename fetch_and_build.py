@@ -1252,6 +1252,23 @@ body{{
 }}
 #counter.has-scenes{{color:#bbb;border-color:#3a3a3a}}
 
+/* Next / previous pass */
+#passbar{{position:absolute;bottom:62px;left:50%;transform:translateX(-50%);z-index:1000;display:none;
+  align-items:center;gap:4px;background:rgba(18,18,18,.92);backdrop-filter:blur(8px);
+  border:1px solid #3a3a3a;border-radius:24px;padding:4px;box-shadow:0 2px 8px rgba(0,0,0,.5);
+  max-width:calc(100% - 24px)}}
+#passbar.show{{display:flex}}
+#passbar button{{background:#2a2a2a;border:1px solid #3a3a3a;color:#ddd;border-radius:18px;
+  width:34px;height:34px;padding:0;font-size:17px;line-height:1;cursor:pointer;flex:none}}
+#passbar button:hover{{background:#333;border-color:#555;color:#fff}}
+#passbar #pass-x{{width:26px;height:26px;font-size:12px;background:none;border-color:transparent;color:#888}}
+#pass-label{{text-align:center;padding:0 8px;min-width:150px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+#pass-label b{{display:block;font-size:13px;color:#eee;font-weight:600}}
+#pass-label span{{display:block;font-size:11px;color:#999}}
+#passbar.on #pass-label b{{color:#ffd54f}}
+#map.pass-on .leaflet-overlay-pane{{opacity:.3;transition:opacity .2s}}
+@media (max-width:700px){{#passbar{{bottom:auto;top:10px}}#pass-label{{min-width:0}}}}
+
 /* ── Overlays button ── */
 #ov-toggle{{
   position:absolute;bottom:56px;left:16px;z-index:1000;
@@ -1869,6 +1886,12 @@ body{{
     <small>Choose a satellite type to show footprints</small>
   </div>
 
+  <div id="passbar" title="Step through the passes over this part of the map">
+    <button id="pass-prev" aria-label="Previous pass">&#8249;</button>
+    <div id="pass-label"></div>
+    <button id="pass-next" aria-label="Next pass">&#8250;</button>
+    <button id="pass-x" aria-label="Stop stepping through passes" title="Clear highlight">&#10005;</button>
+  </div>
   <div id="counter">0 of {total:,} scenes</div>
 
   <!-- Overlays button -->
@@ -2306,7 +2329,82 @@ function updateCounter(n) {{
   el.textContent = n.toLocaleString() + ' of ' + total.toLocaleString() + ' scenes';
   el.classList.toggle('has-scenes', n > 0);
   document.getElementById('empty-state').classList.toggle('hidden', n > 0);
+  passReset();
 }}
+
+// ── Next / previous pass ──────────────────────────────────────────────────────
+// A pass is every frame of one mission taken by one camera on one date, so each
+// camera counts separately. The list is the passes that touch the part of the
+// map on screen, oldest first; it is rebuilt when the filters change or you pan
+// or zoom yourself, but not when stepping moves the map.
+const passes = {{list: [], idx: -1, ignoreUntil: 0, timer: null}};
+map.createPane('passPane').style.zIndex = 450;
+const passRenderer = L.canvas({{pane: 'passPane'}});
+let passLayer = null;
+const passKey = p => [p.satellite || '', p.mission || '', p.camera || '', (p.acquisitionDate || '').slice(0, 10)].join('|');
+
+function passCompute() {{
+  const cur = passes.idx >= 0 && passes.list[passes.idx] ? passes.list[passes.idx].key : null;
+  const by = new Map();
+  for (const f of featsInView()) {{
+    const p = f.properties, date = (p.acquisitionDate || '').slice(0, 10);
+    if (!date) continue;
+    const key = passKey(p);
+    let g = by.get(key);
+    if (!g) by.set(key, g = {{key, date, mission: p.mission || '', camera: p.camera || '', n: 0}});
+    g.n++;
+  }}
+  passes.list = [...by.values()].sort((a, b) => a.date.localeCompare(b.date)
+    || String(a.mission).localeCompare(String(b.mission), undefined, {{numeric: true}})
+    || a.camera.localeCompare(b.camera));
+  passes.idx = cur ? passes.list.findIndex(g => g.key === cur) : -1;
+  if (passes.idx < 0) passClearLayer();
+  passRender();
+}}
+function passClearLayer() {{
+  if (passLayer) {{ map.removeLayer(passLayer); passLayer = null; }}
+  document.getElementById('map').classList.remove('pass-on');
+}}
+function passRender() {{
+  const bar = document.getElementById('passbar'), n = passes.list.length;
+  bar.classList.toggle('show', n > 0);
+  bar.classList.toggle('on', passes.idx >= 0);
+  const g = passes.list[passes.idx];
+  document.getElementById('pass-label').innerHTML = g
+    ? '<b>Pass ' + (passes.idx + 1) + ' of ' + n + '</b><span>' + g.date + (g.mission ? ' · Mission ' + g.mission : '') +
+      (g.camera ? ' · ' + g.camera : '') + ' · ' + g.n + (g.n === 1 ? ' frame' : ' frames') + '</span>'
+    : '<b>' + n.toLocaleString() + (n === 1 ? ' pass' : ' passes') + ' in view</b><span>use ‹ › to step through</span>';
+  document.getElementById('pass-x').style.display = g ? '' : 'none';
+}}
+function passStep(dir) {{
+  const n = passes.list.length;
+  if (!n) return;
+  passes.idx = passes.idx < 0 ? (dir > 0 ? 0 : n - 1) : (passes.idx + dir + n) % n;
+  const g = passes.list[passes.idx];
+  const all = visibleFeats.filter(f => passKey(f.properties) === g.key);
+  passClearLayer();
+  passLayer = L.geoJSON({{type: 'FeatureCollection', features: all}}, {{
+    pane: 'passPane', renderer: passRenderer, interactive: false,
+    style: {{color: '#ffd54f', weight: 2.5, fillColor: '#ffd54f', fillOpacity: 0.2}}
+  }}).addTo(map);
+  document.getElementById('map').classList.add('pass-on');
+  const b = passLayer.getBounds();
+  if (b.isValid() && !map.getBounds().contains(b)) {{
+    passes.ignoreUntil = Date.now() + 1000;   // this move is ours, keep the list
+    map.fitBounds(b, {{padding: [60, 60], maxZoom: map.getZoom()}});
+  }}
+  passRender();
+}}
+function passReset() {{   // the filters changed
+  passes.idx = -1; passClearLayer(); passCompute();
+}}
+document.getElementById('pass-prev').addEventListener('click', () => passStep(-1));
+document.getElementById('pass-next').addEventListener('click', () => passStep(1));
+document.getElementById('pass-x').addEventListener('click', () => {{ passes.idx = -1; passClearLayer(); passRender(); }});
+map.on('moveend', () => {{
+  if (Date.now() < passes.ignoreUntil) return;
+  clearTimeout(passes.timer); passes.timer = setTimeout(passCompute, 250);
+}});
 
 // ── Load scene data (external file keeps index.html small) ────────────────────
 // Scene IDs encode a flight sequence after the mission number:
