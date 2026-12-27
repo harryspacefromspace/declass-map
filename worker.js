@@ -194,12 +194,58 @@ async function proxyDownload(request, url) {
   return new Response(res.body, { status: res.status, headers: out });
 }
 
+// Poor-quality marks, shared by everyone who can get past Access. One small JSON
+// object in the bucket; not listed in SERVABLE, so only this route reads it.
+const QUALITY_KEY = 'quality-marks.json';
+const QUALITY_REASONS = new Set(['Out of focus', 'Cloud cover', 'Film damage', 'Over/under exposed', 'Other']);
+
+async function qualityMarks(request, env, url) {
+  const json = (data, status = 200) => new Response(JSON.stringify(data), {
+    status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  });
+  if (request.method === 'GET') {
+    const obj = await env.SCENES.get(QUALITY_KEY);
+    return json(obj ? await obj.json() : {});
+  }
+  if (request.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+
+  // Writes must come from the map itself.
+  const origin = request.headers.get('Origin');
+  if (!origin || (origin !== url.origin && !ALLOWED_ORIGINS.has(origin))) {
+    return new Response('Forbidden', { status: 403 });
+  }
+  const text = await request.text();
+  if (text.length > 2000) return new Response('Request too large', { status: 413 });
+  let body;
+  try { body = JSON.parse(text); } catch { return new Response('Bad JSON', { status: 400 }); }
+  const { entityId, reason, note } = body || {};
+  if (typeof entityId !== 'string' || !/^[A-Z0-9-]{5,40}$/.test(entityId)) {
+    return new Response('Bad entity ID', { status: 400 });
+  }
+  if (reason !== null && !QUALITY_REASONS.has(reason)) return new Response('Bad reason', { status: 400 });
+
+  // Conditional write, so two saves at once can't overwrite each other.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const obj = await env.SCENES.get(QUALITY_KEY);
+    const marks = obj ? await obj.json() : {};
+    if (reason === null) delete marks[entityId];
+    else marks[entityId] = { reason, note: String(note || '').slice(0, 200), at: new Date().toISOString() };
+    const saved = await env.SCENES.put(QUALITY_KEY, JSON.stringify(marks), {
+      onlyIf: obj ? { etagMatches: obj.etag } : { etagDoesNotMatch: '*' },
+      httpMetadata: { contentType: 'application/json' },
+    });
+    if (saved) return json(marks);
+  }
+  return new Response('Busy, try again', { status: 409 });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (url.pathname.startsWith('/m2m/')) return proxyM2M(request, url);
     if (url.pathname === '/dl') return proxyDownload(request, url);
+    if (url.pathname === '/api/quality') return qualityMarks(request, env, url);
 
     if (url.pathname.startsWith('/img/')) {
       if (request.method !== 'GET' && request.method !== 'HEAD') {

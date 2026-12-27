@@ -431,6 +431,23 @@ body{
 }
 #published-toggle:hover{background:#333;border-color:#555;color:#fff}
 #published-toggle.on{background:#0d2018;border-color:#66bb6a88;color:#66bb6a}
+#poor-toggle{display:flex;align-items:center;gap:6px;background:#2a2a2a;border:1px solid #3a3a3a;color:#bbb;
+  padding:7px 14px;border-radius:8px;cursor:pointer;font-size:13px;white-space:nowrap;flex-shrink:0;font-weight:500}
+#poor-toggle:hover{background:#333;border-color:#555;color:#fff}
+#poor-toggle.on{background:#2a1a14;border-color:#ff8a6588;color:#ffab91}
+.sb-tag.poor,.pu-tag.poor{color:#ff8a65;border-color:#ff8a6544;background:#ff8a650f}
+.sb-item.poor .hit-thumb{position:relative}
+.sb-item.poor .hit-thumb::after{content:'⚠';position:absolute;top:2px;left:4px;color:#ff8a65;font-size:14px;text-shadow:0 0 4px #000}
+.q-btn{display:block;width:100%;margin-top:8px;background:#2a2a2a;border:1px solid #3a3a3a;color:#ccc;border-radius:7px;
+  padding:7px 10px;font-size:12px;cursor:pointer;font-family:inherit}
+.q-btn:hover{background:#333;color:#fff}
+.q-note{font-size:12px;color:#ff8a65;margin:-4px 0 10px;word-break:break-word}
+#q-form{display:none;margin-top:8px;border:1px solid #3a3a3a;border-radius:8px;padding:10px}
+#q-form.open{display:block}
+#q-form label{display:inline-flex;align-items:center;gap:4px;margin:0 10px 6px 0;font-size:12px;color:#ccc;cursor:pointer}
+#q-note{width:100%;box-sizing:border-box;background:#1a1a1a;border:1px solid #3a3a3a;color:#ddd;border-radius:6px;padding:7px 8px;font-size:12px;font-family:inherit}
+.q-actions{display:flex;gap:8px}
+#q-msg{font-size:11.5px;color:#ef9a9a;margin-top:6px}
 .published-dot{width:7px;height:7px;border-radius:50%;background:#444;flex-shrink:0;transition:all .2s}
 #published-toggle.on .published-dot{background:#66bb6a;box-shadow:0 0 5px #66bb6a88}
 #unscanned-toggle{
@@ -950,6 +967,8 @@ body{
     Hide published
   </button>
 
+  <button id="poor-toggle" title="Hide scenes marked as poor quality">⚠ Hide poor quality</button>
+
   <!-- Basemap dropdown -->
   <button id="reset-btn" title="Unselect all satellites and clear every filter">Unselect all</button>
   <div id="view-group">
@@ -1274,6 +1293,10 @@ let areaMode = null;             // 'box' | 'point' while waiting for the user t
 const QUEUE_HASH = location.hash.startsWith('#queue=') ? location.hash.slice(7) : '';
 let areaFilter = null;           // {w,s,e,n,pt,scanned} while an area search is limiting the map
 let hidePublished = false;
+// Poor-quality marks are shared: stored by the Worker, keyed by entity ID.
+let QUALITY = {}, hidePoor = false;
+const Q_REASONS = ['Out of focus', 'Cloud cover', 'Film damage', 'Over/under exposed', 'Other'];
+const qEsc = t => String(t).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 let recentDays = 0;   // 0 = off; else filter to scenes that became downloadable within N days
 // Frame-order window, as a percentage of each mission's flight sequence
 let frameLo = 0, frameHi = 100;
@@ -1309,6 +1332,7 @@ function buildLayers() {
     const p = f.properties;
     if (areaFilter && !inAreaFilter(f)) return false;
     if (ovCoverOnly && ovCoverActive() && !coversOverlay(f)) return false;
+    if (hidePoor && QUALITY[p.entityId]) return false;
 
     // Unscanned frames follow the same filters as everything else (satellite,
     // dates, mission, camera, search). Only two filters can't apply to them:
@@ -1714,15 +1738,19 @@ function renderPopup() {
       <span class="pu-tag" style="color:${c}99;border-color:${c}28">${dsShort}</span>
       ${isUnscanned ? '<span class="pu-tag pu-tag-unscanned">Unscanned</span>' : ''}
       ${p.published ? '<span class="pu-tag pu-tag-published">✓ On SFS</span>' : ''}
+      ${QUALITY[p.entityId] ? '<span class="pu-tag poor">⚠ ' + qEsc(QUALITY[p.entityId].reason) + '</span>' : ''}
     </div>
+    ${QUALITY[p.entityId] && QUALITY[p.entityId].note ? '<div class="q-note">' + qEsc(QUALITY[p.entityId].note) + '</div>' : ''}
     <div class="meta">${metaHtml}</div>
     <div class="pu-footer">
       ${footerActions}
       ${nav}
     </div>
     ${mosaicHtml}
+    ${qualityHtml(p.entityId)}
   </div>`;
   sbDetailBody().scrollTop = 0;
+  qualityWire(p.entityId);
 
   setTimeout(() => {
     const prev = document.getElementById('pu-prev');
@@ -1840,14 +1868,15 @@ function renderHitRows() {
     const cart = scanned
       ? '<button class="sb-cart ' + (cartHas(p.entityId) ? 'in' : '') + '" data-eid="' + p.entityId +
         '" title="Add to download queue">' + (cartHas(p.entityId) ? '✓' : '＋') + '</button>' : '';
-    return `<div class="sb-item${scanned ? '' : ' unsc'}" data-i="${i}">
+    return `<div class="sb-item${scanned ? '' : ' unsc'}${QUALITY[p.entityId] ? ' poor' : ''}" data-i="${i}">
       <div class="hit-thumb">${thumb}</div>
       <div class="sb-meta">
         <div class="sb-id">${p.entityId}</div>
         <div class="sb-sub">${d} · ${p.satellite || '—'}</div>
         ${xtra ? '<div class="sb-xtra">' + xtra + '</div>' : ''}
         <div class="sb-tags">${scanned
-          ? '<span class="sb-tag">Downloadable</span>' : '<span class="sb-tag un">Unscanned</span>'}</div>
+          ? '<span class="sb-tag">Downloadable</span>' : '<span class="sb-tag un">Unscanned</span>'}${
+          QUALITY[p.entityId] ? '<span class="sb-tag poor">⚠ ' + qEsc(QUALITY[p.entityId].reason) + '</span>' : ''}</div>
       </div>${cart}</div>`;
   }).join('') : '<div class="hit-empty">No scenes match these filters.</div>';
   observeHitThumbs();
@@ -2035,6 +2064,7 @@ function updateSidebar(resetPage) {
       ? '<span class="sb-tag un">Unscanned</span>'
       : '<span class="sb-tag">Downloadable</span>');
     if (p.published) tags.push('<span class="sb-tag pub">On SFS</span>');
+    if (QUALITY[p.entityId]) tags.push('<span class="sb-tag poor">⚠ ' + qEsc(QUALITY[p.entityId].reason) + '</span>');
     if (p.firstSeenAvailable && p.firstSeenAvailable > AVAIL_SEED)
       tags.push('<span class="sb-tag new">New</span>');
     // Cart toggle (downloadable scenes only); string-built to avoid nested templates
@@ -2143,6 +2173,54 @@ function cartAddMany(props) {
   return {added, already, unscanned};
 }
 function cartToggle(p) { if (cartHas(p.entityId)) cartRemove(p.entityId); else cartAdd(p); }
+
+// ── Poor-quality marks ────────────────────────────────────────────────────────
+function qualityHtml(eid) {
+  const m = QUALITY[eid];
+  return '<button class="q-btn" id="q-open">' + (m ? '⚑ Edit quality mark' : '⚑ Mark poor quality') + '</button>' +
+    '<div id="q-form">' +
+    Q_REASONS.map(r => '<label><input type="radio" name="q-reason" value="' + r + '"' +
+      ((m ? m.reason : Q_REASONS[0]) === r ? ' checked' : '') + '>' + r + '</label>').join('') +
+    '<input id="q-note" maxlength="200" placeholder="Note (optional)" value="' + qEsc(m && m.note || '') + '">' +
+    '<div class="q-actions"><button class="q-btn" id="q-save">Save mark</button>' +
+    (m ? '<button class="q-btn" id="q-remove">Remove mark</button>' : '') +
+    '</div><div id="q-msg"></div></div>';
+}
+function qualityWire(eid) {
+  const root = sbDetailBody(), q = s => root.querySelector(s);
+  if (!q('#q-open')) return;
+  q('#q-open').addEventListener('click', e => { e.stopPropagation(); q('#q-form').classList.toggle('open'); });
+  const save = async reason => {
+    const note = q('#q-note').value.trim();
+    q('#q-msg').textContent = 'Saving…';
+    try {
+      const r = await fetch('/api/quality', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({entityId: eid, reason, note})});
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      QUALITY = await r.json();
+    } catch (err) {
+      q('#q-msg').textContent = 'Not saved (' + err.message + '). Reload the page and try again.';
+      return;
+    }
+    qualityRefresh();
+  };
+  q('#q-save').addEventListener('click', e => { e.stopPropagation(); save(q('input[name="q-reason"]:checked').value); });
+  if (q('#q-remove')) q('#q-remove').addEventListener('click', e => { e.stopPropagation(); save(null); });
+}
+function qualityRefresh() {
+  if (puFeats[puIdx] && sbDetailBody().querySelector('#q-open')) renderPopup();
+  if (hidePoor) buildLayers(); else updateSidebar(false);
+}
+document.getElementById('poor-toggle').addEventListener('click', e => {
+  hidePoor = !hidePoor;
+  e.currentTarget.classList.toggle('on', hidePoor);
+  e.currentTarget.textContent = hidePoor ? '⚠ Show poor quality' : '⚠ Hide poor quality';
+  buildLayers();
+});
+fetch('/api/quality')
+  .then(r => r.ok ? r.json() : {})
+  .then(marks => { QUALITY = marks; if (visibleFeats.length) qualityRefresh(); })
+  .catch(() => {});
 
 function reflectCartBtn(btn) {
   const inCart = cartHas(btn.dataset.eid);
