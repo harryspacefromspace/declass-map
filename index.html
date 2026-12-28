@@ -1327,11 +1327,9 @@ function styleUnscannedHover() {
            dashArray:'4 4'};
 }
 
-function buildLayers() {
-  Object.values(layers).forEach(l => { try { map.removeLayer(l); } catch(e) {} });
-  visibleFeats = [];
-
-  let feats = GEOJSON.features.filter(f => {
+// Does a scene pass the current filters? anyDate leaves out the date, year and
+// mission filters, which is what the next / previous pass stepper looks through.
+function matchesFilters(f, anyDate) {
     const p = f.properties;
     if (areaFilter && !inAreaFilter(f)) return false;
     if (ovCoverOnly && ovCoverActive() && !coversOverlay(f)) return false;
@@ -1356,22 +1354,22 @@ function buildLayers() {
     }
 
     // Year slider
-    if (yearFiltering && p.year !== null && (p.year < yearLo || p.year > yearHi)) return false;
+    if (!anyDate && yearFiltering && p.year !== null && (p.year < yearLo || p.year > yearHi)) return false;
 
     // Exact date range
     const acq = (p.acquisitionDate || '').slice(0, 10);
-    if (dateLo && acq && acq < dateLo) return false;
-    if (dateHi && acq && acq > dateHi) return false;
+    if (!anyDate && dateLo && acq && acq < dateLo) return false;
+    if (!anyDate && dateHi && acq && acq > dateHi) return false;
 
     // Month-day only filter (cross-year)
-    if (filterMMDD && acq && acq.slice(5) !== filterMMDD) return false;
+    if (!anyDate && filterMMDD && acq && acq.slice(5) !== filterMMDD) return false;
 
     // Exact date (mosaic mode)
-    if (dateFilter && acq !== dateFilter) return false;
+    if (!anyDate && dateFilter && acq !== dateFilter) return false;
 
     // Mission filter
     const ms = missionActive[p.dataset];
-    if (ms !== null && p.mission && !ms.has(p.mission)) return false;
+    if (!anyDate && ms !== null && p.mission && !ms.has(p.mission)) return false;
 
     // Camera filter
     if (p.camera) {
@@ -1385,12 +1383,13 @@ function buildLayers() {
       if (!p.entityId.toLowerCase().includes(q) && !(p.displayId||'').toLowerCase().includes(q)) return false;
     }
     return true;
-  });
+}
 
-  // Frame-order window — applied last, over whatever the other filters left.
-  // Ranked within each mission separately, since frame 1 of two different
-  // missions aren't comparable; "the first 25%" then means the first 25% of
-  // every mission on screen.
+// Frame-order window — applied last, over whatever the other filters left.
+// Ranked within each mission separately, since frame 1 of two different
+// missions aren't comparable; "the first 25%" then means the first 25% of
+// every mission on screen.
+function frameWindow(feats) {
   if (frameLo > 0 || frameHi < 100) {
     const groups = {};
     for (const f of feats) {
@@ -1407,6 +1406,20 @@ function buildLayers() {
     }
     feats = feats.filter(f => keep.has(f));
   }
+  return feats;
+}
+
+// Are the date or mission filters narrowing the search?
+function dateNarrowed() {
+  return yearFiltering || !!dateLo || !!dateHi || !!filterMMDD || !!dateFilter ||
+         Object.values(missionActive).some(ms => ms !== null);
+}
+
+function buildLayers() {
+  Object.values(layers).forEach(l => { try { map.removeLayer(l); } catch(e) {} });
+  visibleFeats = [];
+
+  let feats = frameWindow(GEOJSON.features.filter(f => matchesFilters(f)));
 
   const byDs = {};
   const unscannedFeats = [];
@@ -1463,9 +1476,9 @@ function updateCounter(n) {
 // ── Next / previous pass ──────────────────────────────────────────────────────
 // A pass is every frame of one mission taken by one camera on one date, so each
 // camera counts separately. The list is the passes that touch the part of the
-// map on screen, oldest first; it is rebuilt when the filters change or you pan
-// or zoom yourself, but not when stepping moves the map.
-const passes = {list: [], idx: -1, ignoreUntil: 0, timer: null};
+// map on screen on any date (the date and mission filters don't limit it), oldest
+// first. It is rebuilt when the filters change or you pan or zoom.
+const passes = {list: [], idx: -1, ignoreUntil: 0, timer: null, pool: null, shown: []};
 map.createPane('passPane').style.zIndex = 450;
 const passRenderer = L.canvas({pane: 'passPane'});
 let passLayer = null;
@@ -1473,14 +1486,17 @@ const passKey = p => [p.satellite || '', p.mission || '', p.camera || '', (p.acq
 
 function passCompute() {
   const cur = passes.idx >= 0 && passes.list[passes.idx] ? passes.list[passes.idx].key : null;
-  const by = new Map();
-  for (const f of featsInView()) {
+  const by = new Map(), searched = new Set(visibleFeats);
+  if (!passes.pool) passes.pool = dateNarrowed()
+    ? frameWindow(GEOJSON.features.filter(f => matchesFilters(f, true))) : visibleFeats;
+  for (const f of featsInView(passes.pool)) {
     const p = f.properties, date = (p.acquisitionDate || '').slice(0, 10);
     if (!date) continue;
     const key = passKey(p);
     let g = by.get(key);
     if (!g) by.set(key, g = {key, date, sat: p.satellite || '', mission: p.mission || '', camera: p.camera || '', n: 0});
     g.n++;
+    if (searched.has(f)) g.searched = true;
   }
   passes.list = [...by.values()].sort((a, b) => a.date.localeCompare(b.date)
     || String(a.mission).localeCompare(String(b.mission), undefined, {numeric: true})
@@ -1491,6 +1507,7 @@ function passCompute() {
 }
 function passClearLayer() {
   if (passLayer) { map.removeLayer(passLayer); passLayer = null; }
+  passes.shown = [];
   document.getElementById('map').classList.remove('pass-on');
 }
 function passRender() {
@@ -1501,16 +1518,23 @@ function passRender() {
   document.getElementById('pass-label').innerHTML = g
     ? '<b>Pass ' + (passes.idx + 1) + ' of ' + n + '</b><span>' + g.date + (g.sat ? ' · ' + g.sat : '') + (g.mission ? ' · Mission ' + g.mission : '') +
       (g.camera ? ' · ' + g.camera : '') + ' · ' + g.n + (g.n === 1 ? ' frame' : ' frames') + '</span>'
-    : '<b>' + n.toLocaleString() + (n === 1 ? ' pass' : ' passes') + ' in view</b><span>use ‹ › to step through</span>';
+    : '<b>' + n.toLocaleString() + (n === 1 ? ' pass' : ' passes') + ' over this view</b><span>' +
+      (dateNarrowed() ? '‹ › for earlier and later dates' : 'use ‹ › to step through') + '</span>';
   document.getElementById('pass-x').style.display = g ? '' : 'none';
 }
 function passStep(dir) {
   const n = passes.list.length;
   if (!n) return;
-  passes.idx = passes.idx < 0 ? (dir > 0 ? 0 : n - 1) : (passes.idx + dir + n) % n;
+  if (passes.idx < 0) {
+    // Start next to the date you searched for: › goes later than it, ‹ earlier.
+    const mine = dateNarrowed() ? passes.list.map((g, i) => g.searched ? i : -1).filter(i => i >= 0) : [];
+    passes.idx = mine.length ? (dir > 0 ? mine[mine.length - 1] + 1 : mine[0] - 1 + n) % n
+                             : (dir > 0 ? 0 : n - 1);
+  } else passes.idx = (passes.idx + dir + n) % n;
   const g = passes.list[passes.idx];
-  const all = visibleFeats.filter(f => passKey(f.properties) === g.key);
+  const all = passes.pool.filter(f => passKey(f.properties) === g.key);
   passClearLayer();
+  passes.shown = all;
   passLayer = L.geoJSON({type: 'FeatureCollection', features: all}, {
     pane: 'passPane', renderer: passRenderer, interactive: false,
     style: {color: '#ffd54f', weight: 2.5, fillColor: '#ffd54f', fillOpacity: 0.2}
@@ -1519,7 +1543,7 @@ function passStep(dir) {
   passRender();   // the map stays where it is
 }
 function passReset() {   // the filters changed
-  passes.idx = -1; passClearLayer(); passCompute();
+  passes.idx = -1; passes.pool = null; passClearLayer(); passCompute();
 }
 document.getElementById('pass-prev').addEventListener('click', () => passStep(-1));
 document.getElementById('pass-next').addEventListener('click', () => passStep(1));
@@ -1977,7 +2001,8 @@ document.getElementById('sb-close2').addEventListener('click', () => setSidebar(
 
 map.on('click', e => {
   if (areaMode) return;   // this click is choosing an area, not a footprint
-  const hits = visibleFeats.filter(f => ptInPoly(e.latlng, f.geometry));
+  let hits = passes.shown.filter(f => ptInPoly(e.latlng, f.geometry));
+  if (!hits.length) hits = visibleFeats.filter(f => ptInPoly(e.latlng, f.geometry));
   if (!hits.length) return;
   hits.sort((a,b) => polyArea(a.geometry)-polyArea(b.geometry));
   if (!sbOpen) setSidebar(true);
@@ -2010,10 +2035,10 @@ function featBBox(f) {
   return (f._bb = [minX, minY, maxX, maxY]);
 }
 
-function featsInView() {
+function featsInView(list = visibleFeats) {
   const b = map.getBounds();
   const w = b.getWest(), e = b.getEast(), s = b.getSouth(), n = b.getNorth();
-  return visibleFeats.filter(f => {
+  return list.filter(f => {
     const bb = featBBox(f);
     if (!bb) return false;
     return !(bb[2] < w || bb[0] > e || bb[3] < s || bb[1] > n);
