@@ -411,6 +411,9 @@ body{
 #area-panel .area-sec{margin:0;padding:0;border:0}
 .area-sec{margin-top:8px;padding-top:10px;border-top:1px solid #2c2c2c}
 .area-row{display:flex;gap:6px;margin-top:7px}
+.area-h{background:#fff;border:2px solid #1976d2;border-radius:50%;box-shadow:0 0 4px #000a;cursor:grab;touch-action:none}
+.area-h.move{background:#1976d2;border-color:#fff;cursor:move}
+.area-h.move::after{content:'✥';display:block;text-align:center;color:#fff;font-size:12px;line-height:14px}
 .area-btn{flex:1;background:#2a2a2a;border:1px solid #3a3a3a;color:#bbb;padding:7px 4px;border-radius:8px;
   font-size:11.5px;cursor:pointer;font-weight:500;font-family:inherit;transition:all .15s}
 .area-btn:hover{border-color:#555;color:#fff;background:#333}
@@ -3704,6 +3707,9 @@ function mergeSites(curated, fetched) {
 // ordinary scenes: filters, the results list, hover and the preview all apply.
 const AREA_Z = 8, AREA_MAX_TILES = 48, AREA_DENSE_BYTES = 400000;
 let areaPM = null, areaLayer = null;
+// The search box ({pts: [corner, opposite corner]}) and its drag handles.
+let areaShape = null, areaHandles = null, areaSeq = 0;
+const areaTiles = new Map();   // tiles already fetched, so adjusting an area is quick
 // The Overlays button and panel sit inside the map element, so without this a click
 // on them also counts as a click on the map (picking an area, opening a footprint).
 for (const id of ['ov-panel', 'ov-toggle', 'area-panel', 'area-open']) {
@@ -3772,25 +3778,32 @@ function areaSummary() {
 }
 
 async function areaLoad(w, s, e, n, pt) {
+  const seq = ++areaSeq;   // a newer search (or Clear) overrides one still loading
   if (!window.pmtiles || !window.MVT) { areaStatus('The tile reader did not load; reload the page.', 'err'); return; }
   const [x0, y0] = lonLatToTile(w, n, AREA_Z), [x1, y1] = lonLatToTile(e, s, AREA_Z);
-  const count = (x1 - x0 + 1) * (y1 - y0 + 1);
+  const jobs = [], tileLon = x => x / 2 ** AREA_Z * 360 - 180;
+  const tileLat = y => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / 2 ** AREA_Z))) * 180 / Math.PI;
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    jobs.push([x, y]);
+  }
+  const count = jobs.length;
   if (count > AREA_MAX_TILES) {
     areaStatus('That area covers ' + count + ' map tiles (the limit is ' + AREA_MAX_TILES +
-               '). Zoom in or draw a smaller box.', 'err');
+               '). Drag the handles to make it smaller, or zoom in and draw again.' +
+               (areaFilter ? ' The results still show the previous area.' : ''), 'err');
     return;
   }
   areaStatus('Loading ' + count + ' tile' + (count === 1 ? '' : 's') + '…');
   areaPM = areaPM || new pmtiles.PMTiles(location.origin + '/data/scenes.pmtiles');
-  const jobs = [];
-  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) jobs.push([x, y]);
   const found = new Map();
   let dense = 0, failed = 0;
   const work = async () => {
     while (jobs.length) {
       const [x, y] = jobs.shift();
       try {
-        const t = await areaPM.getZxy(AREA_Z, x, y);
+        const key = x + '/' + y;
+        const t = areaTiles.has(key) ? areaTiles.get(key) : await areaPM.getZxy(AREA_Z, x, y);
+        areaTiles.set(key, t);
         if (!t) continue;
         if (t.data.byteLength > AREA_DENSE_BYTES) dense++;
         const layer = new MVT.VectorTile(new MVT.PbfReader(new Uint8Array(t.data))).layers.scenes;
@@ -3807,6 +3820,11 @@ async function areaLoad(w, s, e, n, pt) {
   };
   await Promise.all(Array.from({length: 6}, work));
 
+  if (seq !== areaSeq) return;
+  // Start again from the tiles of this area: footprints kept from the last one may
+  // be cut off at its tile edges.
+  GEOJSON.features = GEOJSON.features.filter(f => !f.properties._area);
+  entityIdx = null;
   // A footprint that crosses a tile edge comes back in pieces; join them again.
   const have = entityIndex(), feats = [], bySat = {};
   for (const [id, rec] of found) {
@@ -3840,11 +3858,71 @@ async function areaLoad(w, s, e, n, pt) {
   if (off.length) msg += ' ' + off.join(', ') + ' is switched off in the Satellite filter.';
   if (dense) msg += ' Dense area: some footprints may be missing from the busiest tiles.';
   if (failed) msg += ' ' + failed + ' tile(s) failed to load.';
+  if (areaShape) msg += ' Drag the handles to adjust the box.';
   areaStatus(msg, feats.length && !failed ? 'ok' : (failed ? 'err' : ''));
 }
 function areaOutline(layer) {
   if (areaLayer) map.removeLayer(areaLayer);
   areaLayer = layer.addTo(map);
+}
+const AREA_STYLE = {color: '#42a5f5', weight: 1.5, fill: false, dashArray: '6 4', interactive: false};
+function areaHideHandles() {
+  if (areaHandles) { map.removeLayer(areaHandles); areaHandles = null; }
+}
+function areaForgetShape() { areaShape = null; areaHideHandles(); }
+function areaSetBox(pts) {
+  areaShape = {pts};
+  areaRender();
+  areaApply();
+}
+// Search whatever the box covers now.
+function areaApply() {
+  const b = L.latLngBounds(areaShape.pts);
+  areaLoad(b.getWest(), b.getSouth(), b.getEast(), b.getNorth(), null);
+}
+function areaHandle(latlng, kind, size, title) {
+  return L.marker(latlng, {draggable: true, title, keyboard: false, zIndexOffset: 1000,
+    icon: L.divIcon({className: 'area-h ' + kind, iconSize: [size, size]})}).addTo(areaHandles);
+}
+// The box, with a handle on each corner to resize it and one in the middle to move it.
+function areaRender() {
+  areaHideHandles();
+  if (!areaShape) return;
+  const bounds = () => L.latLngBounds(areaShape.pts);
+  const corner4 = () => { const b = bounds(); return [b.getNorthWest(), b.getNorthEast(), b.getSouthEast(), b.getSouthWest()]; };
+  const outline = L.rectangle(bounds(), AREA_STYLE);
+  areaOutline(outline);
+  areaHandles = L.layerGroup().addTo(map);
+  // Rebuild after the drag has finished with the marker it is replacing.
+  const done = () => setTimeout(() => { areaRender(); areaApply(); }, 0);
+  const move = areaHandle(bounds().getCenter(), 'move', 18, 'Drag to move the box');
+  const corners = corner4().map((p, i) => {
+    const h = areaHandle(p, 'corner', 14, 'Drag to resize');
+    let fixed = null;
+    h.on('dragstart', () => { fixed = corner4()[(i + 2) % 4]; });
+    h.on('drag', () => {
+      const d = h.getLatLng();
+      areaShape.pts = [fixed, d];
+      corners[i ^ 1].setLatLng([d.lat, fixed.lng]);
+      corners[3 - i].setLatLng([fixed.lat, d.lng]);
+      outline.setBounds(bounds());
+      move.setLatLng(bounds().getCenter());
+    });
+    h.on('dragend', done);
+    return h;
+  });
+  let from = null, orig = null;
+  move.on('dragstart', () => {
+    from = map.project(move.getLatLng());
+    orig = areaShape.pts.map(p => map.project(p));
+  });
+  move.on('drag', () => {
+    const d = map.project(move.getLatLng()).subtract(from);
+    areaShape.pts = orig.map(p => map.unproject(p.add(d)));
+    outline.setBounds(bounds());
+    corner4().forEach((c, i) => corners[i].setLatLng(c));
+  });
+  move.on('dragend', done);
 }
 function setAreaMode(m) {
   areaMode = m;
@@ -3856,12 +3934,13 @@ let areaCancel = null;
 function areaStop() {
   if (areaCancel) { areaCancel(); areaCancel = null; }
   setAreaMode(null);
+  if (areaShape && !areaHandles) areaRender();   // a redraw was abandoned
 }
 document.getElementById('area-view').addEventListener('click', () => {
   areaStop();
   const b = map.getBounds();
-  areaOutline(L.rectangle(b.pad(-0.02), {color: '#42a5f5', weight: 1.5, fill: false, dashArray: '6 4', interactive: false}));
-  areaLoad(b.getWest(), b.getSouth(), b.getEast(), b.getNorth(), null);
+  const inner = b.pad(-0.02);
+  areaSetBox([inner.getSouthWest(), inner.getNorthEast()]);
 });
 document.getElementById('area-point').addEventListener('click', () => {
   const was = areaMode === 'point';
@@ -3872,6 +3951,7 @@ document.getElementById('area-point').addEventListener('click', () => {
   const onClick = e => {
     const {lat, lng} = e.latlng;
     areaCancel = null; setAreaMode(null);
+    areaForgetShape();
     areaOutline(L.circleMarker(e.latlng, {radius: 7, color: '#42a5f5', weight: 2, fillOpacity: .25, interactive: false}));
     areaLoad(lng - 0.02, lat - 0.02, lng + 0.02, lat + 0.02, [lng, lat]);
   };
@@ -3883,6 +3963,7 @@ document.getElementById('area-box').addEventListener('click', () => {
   areaStop();
   if (was) { areaStatus(''); return; }
   setAreaMode('box');
+  areaHideHandles();
   areaStatus('Drag on the map to draw a box.');
   const c = map.getContainer();
   let start = null, rect = null;
@@ -3897,9 +3978,9 @@ document.getElementById('area-box').addEventListener('click', () => {
     areaCancel = null;
   };
   const down = ev => {
-    if (ev.target.closest('.leaflet-control, .leaflet-popup, #ov-panel')) return;
+    if (ev.target.closest('.leaflet-control, .leaflet-popup, #ov-panel, #area-panel')) return;
     start = map.mouseEventToLatLng(ev);
-    rect = L.rectangle([start, start], {color: '#42a5f5', weight: 1.5, fill: false, dashArray: '6 4', interactive: false}).addTo(map);
+    rect = L.rectangle([start, start], AREA_STYLE).addTo(map);
     document.addEventListener('pointermove', move);
     document.addEventListener('pointerup', up);
     ev.preventDefault();
@@ -3909,9 +3990,9 @@ document.getElementById('area-box').addEventListener('click', () => {
     const b = L.latLngBounds(start, map.mouseEventToLatLng(ev));
     const tiny = map.latLngToContainerPoint(b.getNorthWest()).distanceTo(map.latLngToContainerPoint(b.getSouthEast())) < 12;
     finish(); setAreaMode(null);
-    if (tiny) { map.removeLayer(rect); areaStatus('Box too small; try again.', 'err'); return; }
-    areaOutline(rect);
-    areaLoad(b.getWest(), b.getSouth(), b.getEast(), b.getNorth(), null);
+    map.removeLayer(rect);
+    if (tiny) { if (areaShape) areaRender(); areaStatus('Box too small; try again.', 'err'); return; }
+    areaSetBox([b.getSouthWest(), b.getNorthEast()]);
   };
   c.addEventListener('pointerdown', down);
   areaCancel = () => { finish(); if (rect) map.removeLayer(rect); };
@@ -3919,6 +4000,8 @@ document.getElementById('area-box').addEventListener('click', () => {
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && areaMode) { areaStop(); areaStatus(''); } });
 document.getElementById('area-clear').addEventListener('click', () => {
   areaStop();
+  areaForgetShape();
+  areaSeq++;
   areaFilter = null;
   GEOJSON.features = GEOJSON.features.filter(f => !f.properties._area);
   if (areaLayer) { map.removeLayer(areaLayer); areaLayer = null; }
