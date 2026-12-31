@@ -418,6 +418,14 @@ body{
   font-size:11.5px;cursor:pointer;font-weight:500;font-family:inherit;transition:all .15s}
 .area-btn:hover{border-color:#555;color:#fff;background:#333}
 .area-btn.on{border-color:#ffa72688;color:#ffcc80;background:#ffa72614}
+#coord-menu{position:absolute;z-index:1200;display:none;background:#181818f2;border:1px solid #3a3a3a;border-radius:8px;
+  padding:4px;box-shadow:0 4px 16px #000a}
+#coord-menu button{display:block;background:none;border:0;border-radius:5px;color:#ddd;font:inherit;font-size:12px;
+  text-align:left;padding:7px 12px;cursor:pointer;white-space:nowrap}
+#coord-menu button{width:100%}
+#coord-menu b{font-weight:500}
+#coord-menu button:hover{background:#2c2c2c;color:#fff}
+#coord-menu span{display:block;color:#888;font-size:11px;margin-top:2px;font-variant-numeric:tabular-nums;user-select:text}
 #area-status{font-size:11px;color:#888;line-height:1.5;margin-top:8px}
 #area-status.err{color:#ef9a9a}
 #area-status.ok{color:#81c995}
@@ -2009,6 +2017,58 @@ map.on('click', e => {
   openDetail(hits, 0, true);
   panForSheet(e.containerPoint);
 });
+
+// ── Right-click (long-press on touch): copy the spot's coordinates ───────────
+const coordMenu = L.DomUtil.create('div', '', map.getContainer());
+coordMenu.id = 'coord-menu';
+L.DomEvent.disableClickPropagation(coordMenu);
+L.DomEvent.on(coordMenu, 'contextmenu', L.DomEvent.stop);
+function coordMenuClose() { coordMenu.style.display = 'none'; }
+map.on('contextmenu', e => {
+  const p = e.latlng.wrap();
+  const text = p.lat.toFixed(6) + ', ' + p.lng.toFixed(6);   // decimal degrees, lat then lon
+  const view = new URLSearchParams(location.search);   // keep any date filter in the link
+  ['lat', 'lon', 'z', 'alt', 'globe'].forEach(k => view.delete(k));
+  view.set('lat', p.lat.toFixed(4)); view.set('lon', p.lng.toFixed(4)); view.set('z', String(map.getZoom()));
+  const link = location.origin + location.pathname + '?' + view;
+  coordMenu.innerHTML =
+    '<button type="button" data-act="coords"><b>Copy coordinates</b><span>' + text + '</span></button>' +
+    '<button type="button" data-act="find"><b>Find scenes covering this spot</b></button>' +
+    '<button type="button" data-act="gmaps"><b>Open in Google Maps (satellite)</b></button>' +
+    '<button type="button" data-act="link"><b>Copy link to this spot</b></button>';
+  coordMenu.style.display = 'block';
+  // open at the pointer, but keep the whole menu on the map
+  const size = map.getSize(), at = e.containerPoint;
+  coordMenu.style.left = Math.max(4, Math.min(at.x, size.x - coordMenu.offsetWidth - 4)) + 'px';
+  coordMenu.style.top  = Math.max(4, Math.min(at.y, size.y - coordMenu.offsetHeight - 4)) + 'px';
+  const copy = async (btn, value) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      btn.firstChild.textContent = 'Copied ✓';
+      setTimeout(() => { if (btn.isConnected) coordMenuClose(); }, 900);
+    } catch (err) {
+      btn.firstChild.textContent = 'Copy failed';
+    }
+  };
+  const [coords, find, gmaps, share] = coordMenu.children;
+  coords.addEventListener('click', () => copy(coords, text));
+  share.addEventListener('click', () => copy(share, link));
+  find.addEventListener('click', () => {
+    coordMenuClose();
+    areaStop();
+    areaPointAt(p);
+    // the panel shows what was found, and has the button to clear the search
+    if (!document.getElementById('area-panel').classList.contains('open')) document.getElementById('area-open').click();
+  });
+  gmaps.addEventListener('click', () => {
+    coordMenuClose();
+    window.open('https://www.google.com/maps?t=k&z=' + Math.max(3, map.getZoom()) +
+                '&q=' + p.lat.toFixed(6) + ',' + p.lng.toFixed(6), '_blank', 'noopener');
+  });
+});
+map.on('click movestart zoomstart', coordMenuClose);
+document.addEventListener('pointerdown', e => { if (!coordMenu.contains(e.target)) coordMenuClose(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') coordMenuClose(); });
 
 // ── Sidebar: list of the scenes drawn on the map ──────────────────────────────
 const SB_PAGE = 60;
@@ -3967,6 +4027,12 @@ document.getElementById('area-view').addEventListener('click', () => {
   const inner = b.pad(-0.02);
   areaSetBox([inner.getSouthWest(), inner.getNorthEast()]);
 });
+function areaPointAt(latlng) {
+  const {lat, lng} = latlng;
+  areaForgetShape();
+  areaOutline(L.circleMarker(latlng, {radius: 7, color: '#42a5f5', weight: 2, fillOpacity: .25, interactive: false}));
+  areaLoad(lng - 0.02, lat - 0.02, lng + 0.02, lat + 0.02, [lng, lat]);
+}
 document.getElementById('area-point').addEventListener('click', () => {
   const was = areaMode === 'point';
   areaStop();
@@ -3974,11 +4040,8 @@ document.getElementById('area-point').addEventListener('click', () => {
   setAreaMode('point');
   areaStatus('Click the map: scenes covering that spot are loaded.');
   const onClick = e => {
-    const {lat, lng} = e.latlng;
     areaCancel = null; setAreaMode(null);
-    areaForgetShape();
-    areaOutline(L.circleMarker(e.latlng, {radius: 7, color: '#42a5f5', weight: 2, fillOpacity: .25, interactive: false}));
-    areaLoad(lng - 0.02, lat - 0.02, lng + 0.02, lat + 0.02, [lng, lat]);
+    areaPointAt(e.latlng);
   };
   map.once('click', onClick);
   areaCancel = () => map.off('click', onClick);
@@ -4003,6 +4066,7 @@ document.getElementById('area-box').addEventListener('click', () => {
     areaCancel = null;
   };
   const down = ev => {
+    if (ev.button) return;
     if (ev.target.closest('.leaflet-control, .leaflet-popup, #ov-panel, #area-panel')) return;
     start = map.mouseEventToLatLng(ev);
     rect = L.rectangle([start, start], AREA_STYLE).addTo(map);
